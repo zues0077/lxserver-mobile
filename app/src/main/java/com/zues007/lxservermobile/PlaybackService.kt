@@ -233,18 +233,37 @@ class PlaybackService : Service() {
 
     private fun createChannel() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+        // 渠道 importance 一旦创建，App 无法再改（只能由用户在系统设置里调）。
+        // 老版本用的是 IMPORTANCE_LOW 的 "lxserver_playback"，在 vivo/OPPO 等 ROM 上
+        // 低重要级渠道不会在锁屏出现媒体卡片；升级后必须换一个新的 channelId 才能拿到
+        // DEFAULT 级别，所以这里是 v2，并顺手删掉旧渠道（同 id 的旧渠道不会被复用）。
+        if (nm.getNotificationChannel(LEGACY_CHANNEL_ID) != null) {
+            try {
+                nm.deleteNotificationChannel(LEGACY_CHANNEL_ID)
+            } catch (_: Throwable) {
+            }
+        }
+        val existing = nm.getNotificationChannel(CHANNEL_ID)
+        if (existing == null) {
             nm.createNotificationChannel(
                 NotificationChannel(
                     CHANNEL_ID,
                     getString(R.string.notif_channel_name),
-                    // LOW：不出声、不弹横幅，但通知条常驻，这是前台服务的硬性要求。
-                    NotificationManager.IMPORTANCE_LOW
+                    // DEFAULT：锁屏/通知栏可见的媒体控制卡片需要这个级别。
+                    // 通知本身由 setSound(null,null)+enableVibration(false) 保持静默，
+                    // 不会因为升级到 DEFAULT 而每次播放都叮一声。
+                    NotificationManager.IMPORTANCE_DEFAULT
                 ).apply {
                     setShowBadge(false)
+                    setSound(null, null)
+                    enableVibration(false)
+                    lockscreenVisibility = Notification.VISIBILITY_PUBLIC
                     description = getString(R.string.notif_channel_desc)
                 }
             )
+        } else if (existing.importance < NotificationManager.IMPORTANCE_DEFAULT) {
+            // 用户在系统设置里手动把渠道调低了：尊重用户，不覆盖。
+            CrashLogger.logEvent(this, "notif_channel_low", "importance=${existing.importance}")
         }
     }
 
@@ -313,6 +332,16 @@ class PlaybackService : Service() {
             getString(R.string.notif_close),
             serviceAction(ACTION_STOP, 15)
         )
+
+        // MediaStyle：让系统把这条通知当成「媒体播放通知」来展示（锁屏媒体卡片 /
+        // 通知栏展开视图 / 车机、蓝牙、手表读的都是它）。绑定当前 MediaSession 的 token，
+        // 按钮与系统媒体控制面板共用同一条会话；compact view 只放「上一首/播放暂停/下一首」
+        // 这 3 个（正在播放时），暂停时只显示「继续」，不含「关闭」。
+        val style = Notification.MediaStyle()
+            .setShowActionsInCompactView(*if (playing) intArrayOf(0, 1, 2) else intArrayOf(0))
+        mediaSession?.sessionToken?.let { style.setMediaSession(it) }
+        builder.setStyle(style)
+
         return builder.build()
     }
 
@@ -349,6 +378,15 @@ class PlaybackService : Service() {
 
     private fun initMediaSession() {
         val session = MediaSession(this, "LXServerMobile")
+        // 让系统把本会话当「媒体按钮接收方」：蓝牙耳机/车机的播放暂停键、
+        // 锁屏/通知栏/系统媒体面板的控制都靠它。API 26+ 上这两个 flag 已是
+        // deprecated 的 no-op（会话默认就接管媒体键），保留是为了兼容更低版本
+        // 与 OEM 的实现差异，不会编译失败。
+        @Suppress("DEPRECATION")
+        session.setFlags(
+            MediaSession.FLAG_HANDLES_MEDIA_BUTTONS or
+                MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS
+        )
         session.setCallback(object : MediaSession.Callback() {
             override fun onPlay() {
                 if (CastController.isCasting) {
@@ -459,7 +497,10 @@ class PlaybackService : Service() {
     }
 
     companion object {
-        private const val CHANNEL_ID = "lxserver_playback"
+        // v2：老渠道 "lxserver_playback" 是 IMPORTANCE_LOW 且 App 改不了它的等级，
+        // 升级后换新 id 才能拿到 IMPORTANCE_DEFAULT（见 createChannel）。
+        private const val CHANNEL_ID = "lxserver_playback_v2"
+        private const val LEGACY_CHANNEL_ID = "lxserver_playback"
         private const val NOTIFICATION_ID = 1001
 
         const val ACTION_START = "com.zues007.lxservermobile.action.PLAYBACK_START"
