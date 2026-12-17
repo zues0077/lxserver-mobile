@@ -23,3 +23,4 @@ app/src/main/assets/webplayer/
 
 # Local project tooling / memory (not part of the shipped app)
 .workbuddy/
+.tmp/
